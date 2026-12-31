@@ -46,7 +46,7 @@ from vllm.utils.import_utils import import_from_path
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseForCausalLM
-from vllm_ascend.utils import is_vl_model
+from vllm_ascend.utils import get_rotation_matrix, get_rotation_path, is_vl_model
 
 
 def _load_vllm_minimax_m3_common_module(module_name: str):
@@ -241,6 +241,69 @@ class MiniMaxM3SparseForConditionalGeneration(
         self.language_model = self.model.language_model
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
         self._sync_moe_parameters()
+        self._quarot_rotation = self._load_quarot_rotation(vllm_config)
+
+    def _mm_rotation_handled_by_model(self) -> bool:
+        """Return whether the loaded multimodal path already applies QuaRot ``R``.
+
+        ModelSlim can bake the multimodal output rotation into the checkpoint by
+        adding a ``rot_proj`` layer to the multimodal projector, as the Kimi K3
+        adapter does. In that case the vision tower already returns features in
+        the language model's rotated residual-stream basis. Rotating them again
+        at the embedding boundary would apply ``R`` twice.
+        """
+        projectors = (
+            self.vision_tower,
+            getattr(self.vision_tower, "multi_modal_projector", None),
+            getattr(self.vision_tower, "mm_projector", None),
+            getattr(self, "mm_projector", None),
+        )
+        return any(
+            projector is not None and getattr(projector, "rot_proj", None) is not None for projector in projectors
+        )
+
+    def _load_quarot_rotation(self, vllm_config: VllmConfig) -> torch.Tensor | None:
+        """Load the QuaRot global rotation ``R`` used by the w8a8 checkpoint.
+
+        For QuaRot checkpoints ``R`` is fused into ``embed_tokens``, ``lm_head``
+        and every language-model linear, so the residual stream lives in the
+        rotated basis. The vision tower and the multimodal projectors are *not*
+        rotated in the checkpoint (they are bit-identical to the original
+        weights), hence their outputs have to be rotated here before they are
+        merged into the LM embeddings. Skipping this makes image tokens enter
+        the LM in the wrong basis while text stays correct.
+
+        If the framework/checkpoint already rotates the multimodal outputs
+        (a ``rot_proj`` is present), the embeddings are already in the LM
+        basis and must not be rotated again.
+        """
+        try:
+            rotation_path = get_rotation_path(vllm_config)
+            if rotation_path is None:
+                return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load the QuaRot global rotation: %s", exc)
+            return None
+        if self._mm_rotation_handled_by_model():
+            logger.info("The multimodal projector already applies the QuaRot rotation; skipping it.")
+            return None
+        try:
+            rotation = get_rotation_matrix(rotation_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load the QuaRot global rotation: %s", exc)
+            return None
+        if rotation is None:
+            return None
+        return rotation.float().contiguous()
+
+    def _apply_quarot_rotation(self, embeds: Any) -> Any:
+        """Rotate vision embeddings into the LM residual-stream basis."""
+        rotation = self._quarot_rotation
+        if rotation is None:
+            return embeds
+        if isinstance(embeds, (list, tuple)):
+            return tuple(self._apply_quarot_rotation(e) for e in embeds)
+        return (embeds.float() @ rotation.to(embeds.device)).to(embeds.dtype)
 
     def _sync_moe_parameters(self) -> None:
         language_model = self.language_model
@@ -317,16 +380,19 @@ class MiniMaxM3SparseForConditionalGeneration(
         else:
             pixel_values = image_input["pixel_values"].type(self.vision_tower.dtype)
             if self.use_data_parallel:
-                return run_dp_sharded_mrope_vision_model(
-                    self.vision_tower,
-                    pixel_values,
-                    grid_thw_list,
-                    rope_type="rope_3d",
+                return self._apply_quarot_rotation(
+                    run_dp_sharded_mrope_vision_model(
+                        self.vision_tower,
+                        pixel_values,
+                        grid_thw_list,
+                        rope_type="rope_3d",
+                    )
                 )
             image_embeds = self.vision_tower(
                 pixel_values=pixel_values,
                 grid_thw=grid_thw_list,
             )
+        image_embeds = self._apply_quarot_rotation(image_embeds)
 
         merge_size = self.vision_tower.spatial_merge_size
         sizes = (grid_thw.prod(-1) // (merge_size * merge_size)).tolist()
@@ -342,16 +408,19 @@ class MiniMaxM3SparseForConditionalGeneration(
         else:
             pixel_values = video_input["pixel_values_videos"].type(self.vision_tower.dtype)
             if self.use_data_parallel:
-                return run_dp_sharded_mrope_vision_model(
-                    self.vision_tower,
-                    pixel_values,
-                    grid_thw_list,
-                    rope_type="rope_3d",
+                return self._apply_quarot_rotation(
+                    run_dp_sharded_mrope_vision_model(
+                        self.vision_tower,
+                        pixel_values,
+                        grid_thw_list,
+                        rope_type="rope_3d",
+                    )
                 )
             video_embeds = self.vision_tower(
                 pixel_values=pixel_values,
                 grid_thw=grid_thw_list,
             )
+        video_embeds = self._apply_quarot_rotation(video_embeds)
 
         merge_size = self.vision_tower.spatial_merge_size
         sizes = (grid_thw.prod(-1) // (merge_size * merge_size)).tolist()
