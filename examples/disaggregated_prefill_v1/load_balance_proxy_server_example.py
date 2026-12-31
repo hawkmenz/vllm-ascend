@@ -116,6 +116,7 @@ import argparse
 import asyncio
 import base64
 import functools
+import hashlib
 import heapq
 import ipaddress
 import json
@@ -207,6 +208,10 @@ class BackendServer:
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
     heap_seq: int = 0
+    # Monotonic selection sequence used to break equal-load ties in a
+    # round-robin/LRU fashion instead of always favoring the lowest ordinal.
+    last_picked: int = 0
+    dispatched_requests: int = 0
 
 
 @dataclass
@@ -214,7 +219,7 @@ class RolePools:
     """Per-role scheduling state: live servers, priority heap, and drain-isolated keys."""
 
     servers: dict[str, BackendServer] = field(default_factory=dict)
-    heap: list[tuple[float, int, int, str]] = field(default_factory=list)
+    heap: list[tuple[float, int, int, int, str]] = field(default_factory=list)
     tainted: set[str] = field(default_factory=set)
 
 
@@ -229,6 +234,27 @@ def setup_logging(log_level: str) -> None:
 
 def next_req_id() -> str:
     return str(uuid.uuid4())
+
+
+def conversation_affinity_key(req_data: dict) -> str | None:
+    """Return a stable key for session/conversation based prefill affinity."""
+    user = req_data.get("user")
+    if isinstance(user, str) and user:
+        identity = [req_data.get("model"), "session", user]
+    else:
+        messages = req_data.get("messages") or []
+        first_user_index = next(
+            (i for i, message in enumerate(messages) if message.get("role") == "user"),
+            None,
+        )
+        if first_user_index is None:
+            return None
+        instructions = [
+            message for message in messages[:first_user_index] if message.get("role") in ("system", "developer")
+        ]
+        identity = [req_data.get("model"), instructions, messages[first_user_index]]
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def calculate_prefill_score(request_length: int) -> float:
@@ -280,6 +306,7 @@ class SharedProxyScheduler:
             ServerRole.DECODE: RolePools(),
         }
         self._ordinal = 0
+        self._tie_seq = 0
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -302,25 +329,46 @@ class SharedProxyScheduler:
         self._ordinal += 1
         return ordinal
 
+    def _next_tie_seq(self) -> int:
+        self._tie_seq += 1
+        return self._tie_seq
+
     def _priority(self, role: ServerRole, entry: BackendServer, key: str) -> float:
         if key in self._pool(role).tainted:
             return TAINT_PRIORITY
         if role is ServerRole.PREFILL:
-            return entry.active_tokens + entry.active_kv_cache * 0.3
-        return entry.active_tokens
+            priority = entry.active_tokens + entry.active_kv_cache * 0.3
+        else:
+            priority = entry.active_tokens
+        # Adding/subtracting per-request load values in different orders can
+        # leave tiny floating-point residuals (e.g. 1e-13). Treat those as
+        # zero, otherwise an "idle" backend with an exact 0.0 would always win
+        # over peers with a 1e-13 residual and pin sequential traffic.
+        return 0.0 if priority < 1e-6 else priority
+
+    def _heap_entry(self, role: ServerRole, key: str, entry: BackendServer) -> tuple[float, int, int, int, str]:
+        # ``last_picked`` is the secondary ordering key: equal-priority backends
+        # are chosen in least-recently-picked order (round-robin when idle).
+        return (
+            self._priority(role, entry, key),
+            entry.last_picked,
+            entry.ordinal,
+            entry.heap_seq,
+            key,
+        )
 
     def _push_heap(self, role: ServerRole, key: str) -> None:
         pool = self._pool(role)
         entry = pool.servers[key]
         entry.heap_seq += 1
-        heapq.heappush(pool.heap, (self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+        heapq.heappush(pool.heap, self._heap_entry(role, key, entry))
         if len(pool.heap) > 2 * len(pool.servers):
             self._reset_heap(role)
 
     def _pop_valid(self, role: ServerRole) -> str:
         pool = self._pool(role)
         while pool.heap:
-            _, _, seq, key = heapq.heappop(pool.heap)
+            _, _, _, seq, key = heapq.heappop(pool.heap)
             if key not in pool.servers:
                 continue
             entry = pool.servers[key]
@@ -334,7 +382,7 @@ class SharedProxyScheduler:
         for key, entry in pool.servers.items():
             if bump_seq:
                 entry.heap_seq += 1
-            heap.append((self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+            heap.append(self._heap_entry(role, key, entry))
         heapq.heapify(heap)
         pool.heap = heap
 
@@ -378,6 +426,29 @@ class SharedProxyScheduler:
                 "request_num": self.request_num,
             }
 
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            def describe(role: ServerRole) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "host": entry.host,
+                        "port": entry.port,
+                        "dispatched_requests": entry.dispatched_requests,
+                        "active_tokens": entry.active_tokens,
+                        "active_kv_cache": entry.active_kv_cache,
+                        "tainted": key in self._pool(role).tainted,
+                    }
+                    for key, entry in sorted(
+                        self._pool(role).servers.items(),
+                        key=lambda item: item[1].ordinal,
+                    )
+                ]
+
+            return {
+                "prefill": describe(ServerRole.PREFILL),
+                "decode": describe(ServerRole.DECODE),
+            }
+
     def _pick_server(
         self,
         role: ServerRole,
@@ -385,9 +456,23 @@ class SharedProxyScheduler:
         *,
         active_tokens: bool = False,
         kv_cache: bool = False,
+        affinity_key: str | None = None,
     ) -> dict[str, Any]:
-        key = self._pop_valid(role)
-        entry = self._pool(role).servers[key]
+        pool = self._pool(role)
+        if affinity_key and role is ServerRole.PREFILL:
+            candidates = pool.servers.keys() - pool.tainted
+            if not candidates:
+                raise RuntimeError("No available prefill servers for session affinity")
+            # Rendezvous hashing is stable across workers/restarts.
+            key = max(
+                candidates,
+                key=lambda k: (hashlib.sha256((affinity_key + "\0" + k).encode("utf-8")).digest(), k),
+            )
+        else:
+            key = self._pop_valid(role)
+        entry = pool.servers[key]
+        entry.last_picked = self._next_tie_seq()
+        entry.dispatched_requests += 1
         if active_tokens:
             entry.active_tokens += load
         if kv_cache:
@@ -408,22 +493,26 @@ class SharedProxyScheduler:
             return
         entry = self._pool(role).servers[key]
         if active_tokens:
-            entry.active_tokens -= load
+            entry.active_tokens = entry.active_tokens - load
+            if entry.active_tokens < 1e-6:
+                entry.active_tokens = 0.0
         if kv_cache:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
+            if entry.active_kv_cache < 1e-6:
+                entry.active_kv_cache = 0.0
         self._push_heap(role, key)
 
-    def begin_request(self, load: float) -> dict[str, Any]:
+    def begin_request(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
         """Pick a prefiller, reserve KV pressure, and count this as an active request."""
         with self._lock:
-            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
             self.request_num += 1
             return picked
 
-    def reserve_prefill_kv(self, load: float) -> dict[str, Any]:
+    def reserve_prefill_kv(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
         """Pick a prefiller for recompute without bumping the active request count."""
         with self._lock:
-            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
 
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
@@ -696,6 +785,14 @@ def parse_args() -> argparse.Namespace:
         help="Number of uvicorn worker processes. Scheduling state is shared across workers.",
     )
     parser.add_argument(
+        "--enable-prefill-affinity",
+        action="store_true",
+        help=(
+            "Route requests with the same conversation/session (or X-Session-Id header) to "
+            "the same prefiller using rendezvous hashing for prefix-cache reuse."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         type=str,
         default="INFO",
@@ -941,9 +1038,12 @@ async def assign_instances(
     args = get_global_args()
     prefiller_score = calculate_prefill_score(request_length)
     decoder_score = calculate_decode_score(request_length)
-    request_id = next_req_id()
+    request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    if args.enable_prefill_affinity:
+        prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
+    else:
+        prefiller = await runtime.schedule(pick_prefill, prefiller_score)
     prefiller_key = prefiller["key"]
 
     try:
@@ -1007,6 +1107,10 @@ async def handle_completions_impl(api: str, request: Request):
     request_released = False
     try:
         req_data = await request.json()
+        if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
+            req_data["user"] = session_id
+        if request_id := request.headers.get("X-Request-Id"):
+            req_data["request_id"] = request_id
         req_body = await request.body()
         request_length = len(req_body)
         recompute_context = RecomputeContext.from_request(req_data)
@@ -1214,6 +1318,11 @@ async def reset_prefix_cache(request: Request):
 @app.get("/healthcheck")
 async def healthcheck():
     return get_runtime().scheduler.healthcheck()
+
+
+@app.get("/stats")
+async def stats():
+    return get_runtime().scheduler.get_stats()
 
 
 @app.post("/instances/add")
